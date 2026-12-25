@@ -12,8 +12,8 @@
  *   réappliqués côté backend.
  */
 
-// Interrupteur de mode maquette : passer à `false` dès que le backend est connecté.
-export const USE_MOCK_AUTH = true
+// Interrupteur de mode maquette : passer à `true` uniquement si le backend est arrêté.
+export const USE_MOCK_AUTH = false
 
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '')
 
@@ -23,6 +23,9 @@ export const AUTH_ENDPOINTS = Object.freeze({
   guest: `${API_BASE_URL}/api/auth/guest`,
   logout: `${API_BASE_URL}/api/auth/logout`,
   me: `${API_BASE_URL}/api/auth/me`,
+  playerProfile: `${API_BASE_URL}/api/player/profile`,
+  exportData: `${API_BASE_URL}/api/account/export`,
+  deleteAccount: `${API_BASE_URL}/api/account`,
 })
 
 export const EMPTY_SESSION = Object.freeze({
@@ -397,6 +400,115 @@ export async function logoutSession() {
   })
 
   if (!response.ok && response.status !== 401) {
+    throw new AuthError(GENERIC_SERVER_ERROR, { code: 'SERVER_ERROR', status: response.status })
+  }
+
+  return { ...EMPTY_SESSION }
+}
+
+/**
+ * Récupère les statistiques de jeu du joueur ou de l'invité (niveau, Dabloons, trophées, étoiles).
+ */
+export async function fetchPlayerProfile() {
+  if (USE_MOCK_AUTH) {
+    await simulateMockLatency(150)
+    return {
+      role: 'player',
+      displayName: 'Star Creator',
+      currentLevel: 1,
+      maxLevel: 20,
+      dabloons: 0,
+      trophiesCount: 0,
+      starsForgedCount: 0,
+    }
+  }
+
+  const { response, data } = await requestJson(AUTH_ENDPOINTS.playerProfile, {
+    method: 'GET',
+  })
+
+  if (response.status === 401) {
+    throw new AuthError('Session expirée. Veuillez vous reconnecter.', {
+      code: 'UNAUTHORIZED',
+      status: 401,
+    })
+  }
+
+  if (!response.ok || !data) {
+    throw new AuthError(GENERIC_SERVER_ERROR, { code: 'SERVER_ERROR', status: response.status })
+  }
+
+  return {
+    role: data.role === 'guest' ? 'guest' : 'player',
+    displayName: typeof data.displayName === 'string' ? data.displayName : 'Star Creator',
+    currentLevel: Number.isFinite(data.currentLevel) ? data.currentLevel : 1,
+    maxLevel: Number.isFinite(data.maxLevel) ? data.maxLevel : 20,
+    dabloons: Number.isFinite(data.dabloons) ? data.dabloons : 0,
+    trophiesCount: Number.isFinite(data.trophiesCount) ? data.trophiesCount : 0,
+    starsForgedCount: Number.isFinite(data.starsForgedCount) ? data.starsForgedCount : 0,
+  }
+}
+
+/**
+ * RGPD Art. 15 & Art. 20 : exporte les données personnelles du compte connecté (JSON).
+ */
+export async function exportAccountData() {
+  if (USE_MOCK_AUTH) {
+    await simulateMockLatency(200)
+    return {
+      exportedAt: new Date().toISOString(),
+      account: { userId: 'mock-player-session', displayName: 'Star Creator' },
+      gameplay: { dabloons: 0, currentLevel: 1, starDiary: [] },
+    }
+  }
+
+  const { response, data } = await requestJson(AUTH_ENDPOINTS.exportData, {
+    method: 'GET',
+  })
+
+  if (response.status === 401) {
+    throw new AuthError('Session expirée. Veuillez vous reconnecter.', {
+      code: 'UNAUTHORIZED',
+      status: 401,
+    })
+  }
+
+  if (!response.ok || !data) {
+    throw new AuthError(GENERIC_SERVER_ERROR, { code: 'SERVER_ERROR', status: response.status })
+  }
+
+  return data
+}
+
+/**
+ * RGPD Art. 17 (Droit à l'effacement) : supprime définitivement le compte et ses sessions.
+ */
+export async function deleteAccount({ password }) {
+  if (typeof password !== 'string' || password.length === 0) {
+    throw new AuthError('Veuillez saisir votre mot de passe pour confirmer la suppression.', {
+      code: 'PASSWORD_REQUIRED',
+      status: 400,
+    })
+  }
+
+  if (USE_MOCK_AUTH) {
+    await simulateMockLatency(250)
+    return { ...EMPTY_SESSION }
+  }
+
+  const { response } = await requestJson(AUTH_ENDPOINTS.deleteAccount, {
+    method: 'DELETE',
+    body: { password },
+  })
+
+  if (response.status === 401) {
+    throw new AuthError('Mot de passe incorrect. La suppression du compte a été annulée.', {
+      code: 'INVALID_CREDENTIALS',
+      status: 401,
+    })
+  }
+
+  if (!response.ok) {
     throw new AuthError(GENERIC_SERVER_ERROR, { code: 'SERVER_ERROR', status: response.status })
   }
 

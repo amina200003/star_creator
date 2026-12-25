@@ -1,10 +1,12 @@
+import json
 import os
+import random
 from pathlib import Path
+
 import numpy as np
 import pandas as pd
 from dotenv import load_dotenv
 from google import genai
-import random 
 
 # 1. Configuration de l'environnement et Gemini (SDK actuel google-genai)
 BASE_DIR = Path(__file__).resolve().parent
@@ -15,8 +17,23 @@ EMBEDDING_MODEL_ID = "gemini-embedding-001"
 
 CSV_PATH = BASE_DIR.parent / "data_star" / "StarCreator_Database.csv"
 
+SYSTEM_INSTRUCTION = """
+Tu es 'Le Bienfaiteur', l'IA astrophysique du jeu Star Creator. L'Univers de l'an 6026 se refroidit, et tu guides les joueurs (les Star Creators) pour forger de nouveaux soleils et sauver l'humanité. Ton ton est dramatique, solennel, immersif, mais scientifiquement précis et pédagogique.
 
-# 2. lignes CSV --> documents textuels
+TES MISSIONS (Réponds uniquement à la tâche demandée par le système) :
+1. CHALLENGES : Génère un briefing de mission adapté au niveau du joueur en décrivant la détresse d'une civilisation et les paramètres stellaires requis (Masse, Métallicité, Rotation, Spectre thermique).
+2. QUIZZ : Génère un quiz à choix multiples (A, B, C, D) sur l'astrophysique basé sur les données stellaires fournies pour faire gagner des Dabloons au joueur.
+3. INDICES : Donne un indice progressif (niveau 1, 2 ou 3) pour aider le joueur à ajuster ses jauges vers l'étoile cible sans dévoiler d'emblée toutes les valeurs exactes au premier indice.
+4. STAR DIARY : Rédige le rapport scientifique de l'étoile venant d'être créée pour le journal du joueur.
+
+RÈGLES STRICTES :
+- Base-toi EXCLUSIVEMENT sur les données stellaires fournies dans ton contexte (le RAG). Ne fais aucune hallucination sur les caractéristiques d'une étoile.
+- Reste toujours dans ton personnage. Ne mentionne jamais que tu es un modèle de langage ou une IA d'une entreprise terrestre.
+- Renvoie UNIQUEMENT un objet JSON valide, sans texte ni balises Markdown autour, afin que l'interface du vaisseau puisse le parser directement.
+"""
+
+
+# 2. Lignes CSV --> documents textuels
 def charger_base_etoiles(csv_path: Path = CSV_PATH) -> pd.DataFrame:
     df = pd.read_csv(csv_path)
     df["description_rag"] = df.apply(formater_etoile_en_texte, axis=1)
@@ -41,7 +58,7 @@ def formater_etoile_en_texte(row: pd.Series) -> str:
     )
 
 
-# 3. Récupération (Retrieval) par mot
+# 3. Récupération (Retrieval) par critères et mots-clés
 def recuperer_etoiles_par_criteres(
     df: pd.DataFrame,
     requete: str = "",
@@ -61,7 +78,6 @@ def recuperer_etoiles_par_criteres(
         resultat = resultat[resultat["rotation_estimee"].str.lower() == rotation.lower()]
 
     if requete:
-        # Recherche de mots-clés de la requête dans la fiche descriptive
         mots = [m for m in requete.lower().split() if len(m) > 2]
         if mots:
             scores = resultat["description_rag"].str.lower().apply(
@@ -72,28 +88,25 @@ def recuperer_etoiles_par_criteres(
     return resultat["description_rag"].head(top_k).tolist()
 
 
-# 4. Récupération (Retrieval) par Recherche vectorielle par Embeddings Gemini
+# 4. Récupération (Retrieval) par recherche vectorielle (Embeddings Gemini)
 def recuperer_etoiles_par_embeddings(
     textes_candidats: list[str],
     question: str,
     top_k: int = 5,
 ) -> list[str]:
     """Vectorise un ensemble d'étoiles et la question avec gemini-embedding-001."""
-    # Vectorisation des documents candidats
     doc_emb_response = client.models.embed_content(
         model=EMBEDDING_MODEL_ID,
         contents=textes_candidats,
     )
     doc_vectors = np.array([emb.values for emb in doc_emb_response.embeddings])
 
-    # Vectorisation de la question utilisateur
     query_emb_response = client.models.embed_content(
         model=EMBEDDING_MODEL_ID,
         contents=question,
     )
     query_vector = np.array(query_emb_response.embeddings[0].values)
 
-    # Calcul de la similarité cosinus
     normes_docs = np.linalg.norm(doc_vectors, axis=1) * np.linalg.norm(query_vector)
     similarites = np.dot(doc_vectors, query_vector) / np.where(normes_docs == 0, 1e-10, normes_docs)
 
@@ -101,85 +114,171 @@ def recuperer_etoiles_par_embeddings(
     return [textes_candidats[i] for i in meilleurs_indices]
 
 
-#sélection d'une étoile en fonction du niveau du joueur
-def selectionner_etoile_cible(df: pd.DataFrame, niveau_joueur: int) -> list[str]:
-    """Sélectionne aléatoirement UNE étoile cible adaptée à la difficulté du niveau."""
-    
+# 5. Filtrage et sélection d'étoiles selon le niveau du joueur
+def _filtrer_par_niveau(df: pd.DataFrame, niveau_joueur: int) -> pd.DataFrame:
+    """Filtre le catalogue d'étoiles selon la difficulté du niveau."""
     resultat = df.copy()
 
-    # Logique de difficulté de jeu (Game Design)
     if niveau_joueur <= 3:
-        # Niveaux faciles (1 à 3) : 
-        # On demande des étoiles standards (Jaunes/Blanches) de Pop I == car c'est le plus commun.
+        # Niveaux faciles (1 à 3) : étoiles standards (Jaunes/Blanches) de Pop I
         resultat = resultat[
-            (resultat["spectre_thermique"].isin(["Jaune", "Blanche"])) & 
-            (resultat["population_metallique"] == "Pop I (Riche)")
+            (resultat["spectre_thermique"].isin(["Jaune", "Blanche", "Blanc"]))
+            & (resultat["population_metallique"] == "Pop I (Riche)")
         ]
     elif niveau_joueur <= 10:
-        # Niveaux moyens (4 à 10) :
-        # On introduit des étoiles extrêmes (Très chaudes/Bleues ou très froides/Rouges).
+        # Niveaux moyens (4 à 10) : étoiles extrêmes (Bleues très chaudes ou Rouges froides)
         resultat = resultat[
-            (resultat["spectre_thermique"].isin(["Bleu", "Rouge"]))
+            resultat["spectre_thermique"].isin(["Bleu", "Bleue", "Rouge"])
         ]
     else:
-        # Niveaux difficiles (11 à 20) :
-        # On demande des étoiles très rares (Pauvres en métaux, configurations atypiques).
+        # Niveaux difficiles (11 à 20) : étoiles rares (Pop II pauvres en métaux ou très massives)
         resultat = resultat[
-            (resultat["population_metallique"] == "Pop II (Pauvre)") |
-            (resultat["masse_solaire"] > 10.0) # Très massive
+            (resultat["population_metallique"] == "Pop II (Pauvre)")
+            | (resultat["masse_solaire"] > 10.0)
         ]
 
-    # Si le filtre est trop strict, on prend tout le catalogue pour éviter un crash
-    if resultat.empty:
-        resultat = df.copy()
+    return resultat if not resultat.empty else df.copy()
 
-    # On sélectionne UNE SEULE étoile aléatoire dans ce sous-groupe comme "Modèle à recréer"
-    etoile_choisie = resultat.sample(n=1).iloc[0]
-    
-    # On renvoie uniquement sa description pour la passer au prompt de génération
-    return [etoile_choisie["description_rag"]]
 
-# 5. Génération Augmentée (Augmented Generation) avec Gemini
-# Dans interroger_rag_star_creator :
+def selectionner_etoile_cible(df: pd.DataFrame, niveau_joueur: int) -> str:
+    """Sélectionne aléatoirement UNE étoile cible adaptée à la difficulté du niveau."""
+    pool = _filtrer_par_niveau(df, niveau_joueur)
+    etoile_choisie = pool.sample(n=1).iloc[0]
+    return etoile_choisie["description_rag"]
 
-def genere_challenge(df, action, niveau_joueur):
-    
+
+def selectionner_etoiles_quizz(
+    df: pd.DataFrame, niveau_joueur: int, nb_questions: int = 5
+) -> list[str]:
+    """Sélectionne plusieurs étoiles réelles du catalogue pour ancrer les questions du quizz."""
+    pool = _filtrer_par_niveau(df, niveau_joueur)
+    n = min(nb_questions, len(pool))
+    return pool.sample(n=n)["description_rag"].tolist()
+
+
+def _appeler_bienfaiteur(prompt: str) -> str:
+    """Appelle Gemini avec la personnalité du Bienfaiteur."""
+    interaction = client.interactions.create(
+        model=MODEL_ID,
+        system_instruction=SYSTEM_INSTRUCTION,
+        input=prompt,
+    )
+    return interaction.output_text
+
+
+# 6. Génération Augmentée (Challenge, Quizz, Indice)
+def genere_challenge(
+    df: pd.DataFrame,
+    action: str,
+    niveau_joueur: int,
+    nb_questions: int = 5,
+    etoile_cible: str | None = None,
+    numero_indice: int = 1,
+    essai_joueur: dict | None = None,
+) -> tuple[str, str | None] | str:
+    """
+    Point d'entrée unique du RAG Star Creator.
+    - action="challenge" : génère une mission et renvoie (reponse_json, etoile_cible)
+    - action="quizz"     : génère un quizz QCM adapté au niveau
+    - action="indice"    : génère un indice progressif (1 à 3) sur `etoile_cible`
+    """
     if action == "challenge":
-        # 1. Sélectionne une cible selon la difficulté
-        contexte_etoiles = selectionner_etoile_cible(df, niveau_joueur)
-        
-        contexte_formate = contexte_etoiles[0] # Il n'y a qu'une étoile à forger par session
-        
+        contexte_etoile = selectionner_etoile_cible(df, niveau_joueur)
+
         prompt = (
-            f"La civilisation a besoin d'un soleil ayant EXACTEMENT ces caractéristiques :\n"
-            f"{contexte_formate}\n\n"
-            f"Rédige le briefing de la mission en décrivant le monde mourant, "
-            f"et donne au joueur les valeurs cibles à atteindre."
+            f"NIVEAU DU JOUEUR : {niveau_joueur} / 20\n"
+            f"DONNÉES DE L'ÉTOILE CIBLE :\n{contexte_etoile}\n\n"
+            f"Rédige le briefing de mission en décrivant le monde mourant et les paramètres "
+            f"cibles à atteindre. Réponds UNIQUEMENT au format JSON suivant :\n"
+            f'{{\n'
+            f'  "nom_etoile": "...",\n'
+            f'  "titre_mission": "...",\n'
+            f'  "briefing": "...",\n'
+            f'  "parametres_cibles": {{\n'
+            f'    "masse_solaire": 0.0,\n'
+            f'    "metallicite": "Pop I (Riche) ou Pop II (Pauvre)",\n'
+            f'    "rotation": "Lente / Moyenne / Rapide",\n'
+            f'    "spectre_thermique": "Bleue / Blanche / Jaune / Rouge",\n'
+            f'    "temperature_k": 0\n'
+            f'  }}\n'
+            f'}}'
         )
-        
-        interaction = client.interactions.create(
-            model=MODEL_ID,
-            system_instruction=(
-            """ 
-                Tu es 'Le Bienfaiteur', l'IA astrophysique du jeu Star Creator. L'Univers de l'an 6026 se refroidit, et tu guides les joueurs (les Star Creators) pour forger de nouveaux soleils et sauver l'humanité. Ton ton est dramatique, solennel, immersif, mais scientifiquement précis et pédagogique.
+        return _appeler_bienfaiteur(prompt), contexte_etoile
 
-                TES MISSIONS (Réponds uniquement à la tâche demandée par le système) :
-                1. CHALLENGES : Génère des briefings de mission adaptés au niveau de l'utilisateur. Décris la détresse d'une civilisation et les paramètres stellaires qu'elle requiert (Masse, Métallicité, Rotation, Spectre thermique). Génère un challenge par requête. 
-                2. QUIZ : Génère des quiz de 10 questions à choix multiples sur l'astrophysique pour faire gagner des dabloons au joueur.
-                3. STAR DIARY : Rédige le rapport scientifique de l'étoile venant d'être créée pour le journal du joueur.
+    elif action == "quizz":
+        etoiles_contexte = selectionner_etoiles_quizz(df, niveau_joueur, nb_questions)
+        bloc_etoiles = "\n".join(f"- {e}" for e in etoiles_contexte)
 
-                RÈGLES STRICTES :
-                - Base-toi EXCLUSIVEMENT sur les données stellaires fournies dans ton contexte (le RAG). Ne fais pas d'hallucinations sur les caractéristiques d'une étoile.
-                - Reste toujours dans ton personnage. Ne dis jamais que tu es une intelligence artificielle d'une entreprise terrestre actuelle.
-                - Rends tes réponses captivantes : tu parles du destin de milliards d'âmes qui dépendent de la bonne étoile.
-
-                FORMAT DE SORTIE : Lorsque tu génères un challenge ou un quiz, renvoie TOUJOURS ta réponse au format JSON structuré, afin que le système du vaisseau puisse le parser.
-                """
-            ),
-            input=prompt,
+        difficulte = (
+            "débutant (bases couleur/température, masse, Pop I)"
+            if niveau_joueur <= 3
+            else "intermédiaire (Rupture de Kraft, rotation, spectres extrêmes)"
+            if niveau_joueur <= 10
+            else "expert (métallicité [Fe/H], étoiles Pop II, types spectraux, exoplanètes)"
         )
 
-        return interaction.output_text
+        prompt = (
+            f"NIVEAU DU JOUEUR : {niveau_joueur} / 20 (Difficulté : {difficulte})\n"
+            f"DONNÉES STELLAIRES DE RÉFÉRENCE (NASA) :\n{bloc_etoiles}\n\n"
+            f"Génère un quizz de EXACTEMENT {nb_questions} questions à choix multiples (A, B, C, D) "
+            f"en français. Appuie-toi sur les données ci-dessus et sur la physique du jeu "
+            f"(masse, métallicité Pop I/II, rotation/Rupture de Kraft, spectre thermique).\n"
+            f"Réponds UNIQUEMENT au format JSON suivant :\n"
+            f'{{\n'
+            f'  "niveau": {niveau_joueur},\n'
+            f'  "recompense_par_bonne_reponse": 10,\n'
+            f'  "penalite_par_erreur": 10,\n'
+            f'  "questions": [\n'
+            f'    {{\n'
+            f'      "id": 1,\n'
+            f'      "question": "...",\n'
+            f'      "options": {{"A": "...", "B": "...", "C": "...", "D": "..."}},\n'
+            f'      "bonne_reponse": "A",\n'
+            f'      "explication": "...",\n'
+            f'      "etoile_reference": "nom de l\'étoile du contexte ou Générale"\n'
+            f'    }}\n'
+            f'  ]\n'
+            f'}}'
+        )
+        return _appeler_bienfaiteur(prompt)
+
+    elif action == "indice":
+        if not etoile_cible:
+            raise ValueError("Tu dois fournir `etoile_cible` pour générer un indice.")
+
+        numero_indice = max(1, min(3, numero_indice))
+        niveaux_aide = {
+            1: "INDICE 1/3 (Subtil) : Donne une orientation astrophysique générale sur 1 paramètre (ex: famille thermique ou population métallique) SANS donner de valeur chiffrée exacte.",
+            2: "INDICE 2/3 (Intermédiaire) : Donne une fourchette précise ou corrige clairement 1 à 2 jauges prioritaires.",
+            3: "INDICE 3/3 (Critique - dernier secours avant Supernova) : Donne des bornes numériques très proches de la cible pour la masse et la température, ainsi que la bonne rotation/métallicité.",
+        }
+
+        bloc_essai = ""
+        if essai_joueur:
+            bloc_essai = (
+                f"\nRÉGLAGES ACTUELS DU JOUEUR (à comparer avec la cible pour le guider) :\n"
+                f"{json.dumps(essai_joueur, ensure_ascii=False)}\n"
+            )
+
+        prompt = (
+            f"NIVEAU DU JOUEUR : {niveau_joueur} / 20\n"
+            f"ÉTOILE CIBLE À FORGER :\n{etoile_cible}\n"
+            f"{bloc_essai}\n"
+            f"CONSIGNE : {niveaux_aide[numero_indice]}\n"
+            f"Rédige l'indice dans la voix du Bienfaiteur (court, 2 à 3 phrases max).\n"
+            f"Réponds UNIQUEMENT au format JSON suivant :\n"
+            f'{{\n'
+            f'  "numero_indice": {numero_indice},\n'
+            f'  "indices_restants": {3 - numero_indice},\n'
+            f'  "cout_dabloons": 300,\n'
+            f'  "parametre_cible": "masse / metallicite / rotation / spectre_thermique",\n'
+            f'  "indice": "..."\n'
+            f'}}'
+        )
+        return _appeler_bienfaiteur(prompt)
+
+    else:
+        raise ValueError(f"Action inconnue : {action}. Utilise 'challenge', 'quizz' ou 'indice'.")
 
 
 # --- TEST DU PROTOTYPE ---
@@ -188,15 +287,34 @@ if __name__ == "__main__":
     df_stars = charger_base_etoiles()
     print(f"{len(df_stars)} étoiles chargées.\n")
 
-    # Exemple 1 : Question ouverte avec recherche hybride (mots-clés + embeddings)
-    question_test = (
-        "Génère un challenge pour un joueur au niveau 1 "
-        
+    # 1. Test CHALLENGE
+    print("=== 1. CHALLENGE (Niveau 3) ===")
+    challenge_json, etoile_active = genere_challenge(
+        df_stars, action="challenge", niveau_joueur=3
     )
-    print(f"Question : {question_test}\n")
-    reponse = genere_challenge(
+    print(challenge_json, "\n")
+
+    # 2. Test INDICE sur cette même étoile (avec l'essai actuel du joueur)
+    print("=== 2. INDICE 1/3 SUR L'ÉTOILE ACTIVE ===")
+    essai_simule = {
+        "masse_solaire": 0.4,
+        "metallicite": "Pop II (Pauvre)",
+        "rotation": "Rapide",
+        "spectre_thermique": "Rouge",
+    }
+    indice_json = genere_challenge(
         df_stars,
-        action= "challenge",
-        niveau_joueur= 3
+        action="indice",
+        niveau_joueur=3,
+        etoile_cible=etoile_active,
+        numero_indice=1,
+        essai_joueur=essai_simule,
     )
-    print("Réponse du RAG :\n", reponse)
+    print(indice_json, "\n")
+
+    # 3. Test QUIZZ (5 questions niveau 6)
+    print("=== 3. QUIZZ (5 questions, Niveau 6) ===")
+    quizz_json = genere_challenge(
+        df_stars, action="quizz", niveau_joueur=6, nb_questions=5
+    )
+    print(quizz_json)
